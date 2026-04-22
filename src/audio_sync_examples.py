@@ -1,10 +1,11 @@
 """
-Audio-Synced 3D Grid Animation — ReactiveGeometry
+Atmospheric 3D Grid Animation — ReactiveGeometry
 --------------------------------------------------
-The translucent sphere breathes with the cubes. 
-Cubes transition between a global 'contracted' color and an 'expanded' color
-based on their individual breath phase. These two global colors randomize 
-on every bass hit/beat, creating a cohesive, rolling two-tone mass.
+- Refactored for a slow, ambient, continuous glide.
+- Camera smoothly and constantly orbits the structure.
+- Audio reactivity is softened to gentle color/ripple pulsing 
+  rather than violent axis or speed rerolls.
+- Cube edges remain bright white.
 
 Run via render.sh:
     ./render.sh ~/Music/song.mp3 ReactiveGeometry ql
@@ -20,6 +21,8 @@ import random
 
 warnings.filterwarnings('ignore')
 
+config.renderer = "cairo"
+
 
 # ============================================================================
 # AUDIO FILE CONFIGURATION
@@ -29,9 +32,9 @@ def get_audio_file_path():
     env_path = os.environ.get("AUDIO_FILE")
     if env_path:
         return env_path
-    audio_extensions = ('.wav', '.mp3', '.m4a', '.flac', '.aiff', '.ogg')
     for arg in sys.argv:
-        if arg.lower().endswith(audio_extensions):
+        if any(arg.lower().endswith(e) for e in
+               ('.wav', '.mp3', '.m4a', '.flac', '.aiff', '.ogg')):
             return arg
     return "music.wav"
 
@@ -45,7 +48,7 @@ def get_duration_override():
                 pass
     return None
 
-AUDIO_FILE = get_audio_file_path()
+AUDIO_FILE        = get_audio_file_path()
 DURATION_OVERRIDE = get_duration_override()
 
 try:
@@ -53,107 +56,106 @@ try:
     AUDIO_AVAILABLE = True
 except ImportError:
     AUDIO_AVAILABLE = False
-    print("Warning: audio_sync not found. Install librosa: pip install librosa scipy")
+    print("Warning: audio_sync not found.")
 
 
 # ============================================================================
-# COLOR HELPERS
+# HELPERS
 # ============================================================================
 
-def hex_to_rgb(hex_color):
-    """Convert '#RRGGBB' to (r, g, b) floats in [0, 1]."""
-    h = hex_color.lstrip('#')
+def hex_to_rgb(h):
+    h = h.lstrip('#')
     return tuple(int(h[i:i+2], 16) / 255.0 for i in (0, 2, 4))
 
 def rgb_to_hex(r, g, b):
-    """Convert (r, g, b) floats in [0, 1] to '#RRGGBB'."""
     return '#{:02X}{:02X}{:02X}'.format(
-        int(min(1.0, r) * 255),
-        int(min(1.0, g) * 255),
-        int(min(1.0, b) * 255),
+        int(min(1.0, max(0.0, r)) * 255),
+        int(min(1.0, max(0.0, g)) * 255),
+        int(min(1.0, max(0.0, b)) * 255),
     )
 
-def blend_colors(hex1, hex2, t):
-    """
-    Interpolate from hex1 to hex2 by factor t in [0, 1].
-    t=0 → hex1, t=1 → hex2.
-    Uses a subtle gamma-correction for smoother, perceptual brightness blends.
-    """
-    r1, g1, b1 = hex_to_rgb(hex1)
-    r2, g2, b2 = hex_to_rgb(hex2)
-    
-    # Simple perceptual blend
-    t2 = t ** 0.8 
-    
-    return rgb_to_hex(r1 + (r2 - r1) * t2,
-                      g1 + (g2 - g1) * t2,
-                      b1 + (b2 - b1) * t2)
+def blend_colors(c1, c2, t):
+    t = max(0.0, min(1.0, t))
+    t = t * t * (3.0 - 2.0 * t)   # smoothstep
+    r1, g1, b1 = hex_to_rgb(c1)
+    r2, g2, b2 = hex_to_rgb(c2)
+    return rgb_to_hex(r1+(r2-r1)*t, g1+(g2-g1)*t, b1+(b2-b1)*t)
+
+def slow_sine(t, period, phase=0.0):
+    """[0, 1] sine oscillating at the given period."""
+    return (1.0 - np.cos(2.0 * pi * t / period + phase)) / 2.0
+
+def lerp(a, b, t):
+    return a + (b - a) * max(0.0, min(1.0, t))
+
+def smoothstep(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
 
 
 # ============================================================================
-# REACTIVE GEOMETRY
+# REACTIVE GEOMETRY (ATMOSPHERIC REFACTOR)
 # ============================================================================
 
 class ReactiveGeometry(ThreeDScene):
-    """
-    The sphere is a living membrane that breathes with the cubes.
-    
-    Cubes:
-      - Staggered sinusoidal expansion (rolling wave across grid)
-      - Interpolate smoothly between a global 'contracted' and 'expanded' color.
-      - Global colors swap out on bass hits.
-    """
 
     # ── Grid ─────────────────────────────────────────────────────────────────
     GRID_X    = 5
     GRID_Y    = 5
     GRID_Z    = 4
-    SPACING   = 1.6
-    CUBE_SIZE = 0.38
+    SPACING   = 1.8
+    CUBE_SIZE = 0.42
+
+    # ── Compact cube ──────────────────────────────────────────────────────────
+    COMPACT_SPACING  = 0.44
+    # Vastly elongated state machine for slow transitions
+    COMPACT_FREE_DURATION = 35.0
+    COMPACT_RAMP_DURATION = 12.0
+    COMPACT_HOLD_DURATION =  8.0
 
     # ── Per-cube rotation ─────────────────────────────────────────────────────
-    SPEED_MIN      = 0.10
-    SPEED_MAX      = 0.45
-    ROLL_SPEED_MIN = 0.30
-    ROLL_SPEED_MAX = 1.20
+    # Drastically slowed down for a gliding effect
+    SPEED_MIN      = 0.01
+    SPEED_MAX      = 0.05
+    ROLL_SPEED_MIN = 0.02
+    ROLL_SPEED_MAX = 0.06
 
     # ── Global mass rotation ──────────────────────────────────────────────────
-    GLOBAL_SPEED_MIN      = 0.05
-    GLOBAL_SPEED_MAX      = 0.18
-    GLOBAL_ROLL_SPEED_MIN = 0.15
-    GLOBAL_ROLL_SPEED_MAX = 0.55
-
+    # Extremely slow, ambient drift
+    GLOBAL_SPEED_BASE = 0.025
+    
     # ── Sphere ────────────────────────────────────────────────────────────────
     SPHERE_COLOR          = "#00D9FF"
-    SPHERE_FILL_OPACITY   = 0.05    
-    SPHERE_STROKE_OPACITY = 0.28    
-    SPHERE_STROKE_WIDTH   = 0.7
-    SPHERE_ROTATION_SPEED = 0.06    
-
-    # ── Sphere ripple on bass hit ─────────────────────────────────────────────
-    RIPPLE_OPACITY = 0.85
-    RIPPLE_WIDTH   = 2.8
-    RIPPLE_DECAY   = 7.0    
+    SPHERE_FILL_OPACITY   = 0.04
+    SPHERE_STROKE_OPACITY = 0.20
+    SPHERE_STROKE_WIDTH   = 1.0
+    RIPPLE_OPACITY        = 0.60
+    RIPPLE_WIDTH          = 2.0
+    RIPPLE_DECAY          = 2.0
 
     # ── Breathing ────────────────────────────────────────────────────────────
-    TRACK_BPM       = 150.0   # ← set to your track's BPM
-    BEATS_PER_CYCLE = 4       
-    EXPAND_DISTANCE = 2.4     
-    PHASE_STAGGER   = pi * 0.7
+    # Lowered virtual BPM so the core breathing loop is majestic, not erratic
+    TRACK_BPM       = 15.0
+    BEATS_PER_CYCLE = 4
+    EXPAND_DISTANCE = 3.2
+    PHASE_STAGGER   = pi * 0.72
 
-    # ── Cube Opacity ─────────────────────────────────────────────────────────
-    OPACITY_REST    = 0.92
-    OPACITY_PEAK    = 1.00
+    # ── Cube appearance ───────────────────────────────────────────────────────
+    CUBE_FILL_OPACITY = 0.82
+    EDGE_COLOR        = "#FFFFFF"
+    EDGE_WIDTH        = 3.5
+    EDGE_OPACITY      = 0.90 
 
-    # ── Zoom ─────────────────────────────────────────────────────────────────
-    ZOOM_FAR   = 0.32
-    ZOOM_CLOSE = 0.68
-    ZOOM_BEAT  = 0.10
-    ZOOM_DECAY = 3.5
+    # ── Camera ───────────────────────────────────────────────────────────────
+    ZOOM_BASE        = 0.60
+    # Disabled the violent beat punch
+    ZOOM_BEAT        = 0.00
+    ZOOM_DECAY       = 1.0
 
     # ── Bass hit detection ────────────────────────────────────────────────────
-    HIT_THRESHOLD = 0.45
-    ROLL_COOLDOWN = 0.20
+    # Retained for subtle pulse, but decoupled from speed/axis rerolls
+    HIT_THRESHOLD = 0.55
+    ROLL_COOLDOWN = 1.00
 
     # ── Color palette ─────────────────────────────────────────────────────────
     COLORS = [
@@ -162,19 +164,31 @@ class ReactiveGeometry(ThreeDScene):
         "#AEEA00", "#F50057", "#00E5FF", "#FF9100",
     ]
 
+    # ── Slow modulation periods ───────────────────────────────────────────────
+    # Doubled/Tripled the periods to make background shifts imperceptibly slow
+    MOD_ROTATION_PERIOD    = 35.0
+    MOD_BREATH_PERIOD      = 45.0
+    MOD_OPACITY_PERIOD     = 25.0
+    MOD_SPHERE_ROT_PERIOD  = 60.0
+    MOD_COLOR_BLEND_PERIOD = 30.0
+
     # ─────────────────────────────────────────────────────────────────────────
 
     def construct(self):
         self.camera.background_color = "#030008"
 
-        half_x = (self.GRID_X - 1) * self.SPACING / 2.0
-        half_y = (self.GRID_Y - 1) * self.SPACING / 2.0
-        half_z = (self.GRID_Z - 1) * self.SPACING / 2.0
-        self.sphere_radius_rest = float(
-            np.sqrt(half_x**2 + half_y**2 + half_z**2) + self.CUBE_SIZE * 0.7
+        hx = (self.GRID_X - 1) * self.SPACING / 2.0
+        hy = (self.GRID_Y - 1) * self.SPACING / 2.0
+        hz = (self.GRID_Z - 1) * self.SPACING / 2.0
+        self.sphere_r_rest = float(
+            np.sqrt(hx**2 + hy**2 + hz**2) + self.CUBE_SIZE * 0.9
         )
-        self.sphere_radius_max = self.sphere_radius_rest + self.EXPAND_DISTANCE
-        self.breath_omega = (2.0 * pi * self.TRACK_BPM / 60.0) / self.BEATS_PER_CYCLE
+
+        self.breath_omega_base = (
+            2.0 * pi * self.TRACK_BPM / 60.0
+        ) / self.BEATS_PER_CYCLE
+
+        self.compact_homes = self._compute_compact_homes()
 
         self._build_environment()
         cube_grid, meta_list = self._build_grid()
@@ -182,56 +196,117 @@ class ReactiveGeometry(ThreeDScene):
 
         mass = VGroup(cube_grid)
         self.add(mass)
-        self.add(sphere)   
+        self.add(sphere)
 
         audio_analyzer = None
         duration = 8.0
-
         if AUDIO_AVAILABLE:
             try:
                 audio_analyzer = AudioAnalyzer(AUDIO_FILE)
                 duration = DURATION_OVERRIDE or audio_analyzer.duration
+                print(f"✓ Audio: {AUDIO_FILE}  ({duration:.1f}s)")
             except Exception as exc:
                 print(f"✗ Audio load error: {exc}")
 
-        waypoints = self._build_camera_path(duration)
-        phi0, theta0 = waypoints[0]
-        self.set_camera_orientation(phi=phi0, theta=theta0)
-        self.camera.set_zoom(self.ZOOM_FAR + (self.ZOOM_CLOSE - self.ZOOM_FAR) * 0.3)
+        # Start camera with a decent view
+        self.set_camera_orientation(phi=65 * DEGREES, theta=45 * DEGREES)
+        self.camera.set_zoom(self.ZOOM_BASE)
 
         self.wait(0.3)
         self._run(mass, cube_grid, meta_list, sphere,
-                  audio_analyzer, duration, waypoints)
+                  audio_analyzer, duration)
         self.wait(0.3)
+
+    # ── Compact homes ─────────────────────────────────────────────────────────
+
+    def _compute_compact_homes(self):
+        nx, ny, nz = self.GRID_X, self.GRID_Y, self.GRID_Z
+        s  = self.COMPACT_SPACING
+        ox = -(nx - 1) * s / 2.0
+        oy = -(ny - 1) * s / 2.0
+        oz = -(nz - 1) * s / 2.0
+        out = []
+        for ix in range(nx):
+            for iy in range(ny):
+                for iz in range(nz):
+                    out.append(np.array([ox+ix*s, oy+iy*s, oz+iz*s]))
+        return out
+
+    # ── Compact state machine ─────────────────────────────────────────────────
+
+    def _make_compact_machine(self):
+        FREE  = 0
+        RAMP_IN  = 1
+        HOLD  = 2
+        RAMP_OUT = 3
+
+        state = {'phase': HOLD, 'phase_t': 0.0, 'last_t': 0.0}
+
+        def compact_norm(t):
+            dt = t - state['last_t']
+            state['last_t'] = t
+            state['phase_t'] += dt
+
+            ph  = state['phase']
+            pt  = state['phase_t']
+
+            if ph == HOLD:
+                if pt >= self.COMPACT_HOLD_DURATION:
+                    state['phase']   = RAMP_OUT
+                    state['phase_t'] = 0.0
+                return 1.0
+
+            elif ph == RAMP_OUT:
+                frac = pt / self.COMPACT_RAMP_DURATION
+                if frac >= 1.0:
+                    state['phase']   = FREE
+                    state['phase_t'] = 0.0
+                    return 0.0
+                return 1.0 - smoothstep(frac)
+
+            elif ph == FREE:
+                if pt >= self.COMPACT_FREE_DURATION:
+                    state['phase']   = RAMP_IN
+                    state['phase_t'] = 0.0
+                return 0.0
+
+            else:  # RAMP_IN
+                frac = pt / self.COMPACT_RAMP_DURATION
+                if frac >= 1.0:
+                    state['phase']   = HOLD
+                    state['phase_t'] = 0.0
+                    return 1.0
+                return smoothstep(frac)
+
+        return compact_norm
 
     # ── Sphere ────────────────────────────────────────────────────────────────
 
     def _build_sphere(self):
-        s = Sphere(radius=self.sphere_radius_rest, resolution=(36, 36))
+        s = Sphere(radius=self.sphere_r_rest, resolution=(48, 48))
         s.set_fill(self.SPHERE_COLOR, opacity=self.SPHERE_FILL_OPACITY)
         s.set_stroke(self.SPHERE_COLOR,
                      width=self.SPHERE_STROKE_WIDTH,
                      opacity=self.SPHERE_STROKE_OPACITY)
         return s
 
-    def _resize_sphere(self, sphere, new_radius, current_radius_ref):
-        if abs(new_radius - current_radius_ref[0]) > 1e-5:
-            scale_factor = new_radius / current_radius_ref[0]
-            sphere.scale(scale_factor, about_point=ORIGIN)
-            current_radius_ref[0] = new_radius
+    def _resize_sphere(self, sphere, new_r, r_ref):
+        if abs(new_r - r_ref[0]) > 1e-5:
+            sphere.scale(new_r / r_ref[0], about_point=ORIGIN)
+            r_ref[0] = new_r
 
     # ── Environment ───────────────────────────────────────────────────────────
 
     def _build_environment(self):
         rng = np.random.default_rng(seed=7)
         stars = VGroup()
-        for _ in range(300):
-            dot = Dot(radius=rng.uniform(0.007, 0.025))
+        for _ in range(350):
+            dot = Dot(radius=rng.uniform(0.006, 0.022))
             dot.set_color(WHITE)
-            dot.set_opacity(rng.uniform(0.10, 0.50))
-            dot.move_to([rng.uniform(-20, 20),
-                         rng.uniform(-14, 14),
-                         rng.uniform(-16, -4)])
+            dot.set_opacity(rng.uniform(0.08, 0.45))
+            dot.move_to([rng.uniform(-22, 22),
+                         rng.uniform(-15, 15),
+                         rng.uniform(-18, -5)])
             stars.add(dot)
         self.add(stars)
 
@@ -251,41 +326,49 @@ class ReactiveGeometry(ThreeDScene):
         for ix in range(nx):
             for iy in range(ny):
                 for iz in range(nz):
-                    # Initial color doesn't strictly matter now as it gets overwritten, but we set a default
-                    color = self.COLORS[0]
                     cube = Cube(
                         side_length=self.CUBE_SIZE,
-                        fill_color=color,
-                        fill_opacity=self.OPACITY_REST,
-                        stroke_width=0.4,
-                        stroke_color=WHITE,
-                        stroke_opacity=0.12,
+                        fill_color=self.COLORS[0],
+                        fill_opacity=self.CUBE_FILL_OPACITY,
+                        stroke_width=0,
+                        stroke_opacity=0,
                     )
-                    home = np.array([ox + ix * self.SPACING,
-                                     oy + iy * self.SPACING,
-                                     oz + iz * self.SPACING])
-                    cube.move_to(home)
 
-                    dist = np.linalg.norm(home)
-                    outward = home / dist if dist > 1e-4 else self._random_axis(rng)
+                    for face in cube.family_members_with_points():
+                        face.set_stroke(
+                            color=self.EDGE_COLOR,
+                            width=self.EDGE_WIDTH,
+                            opacity=self.EDGE_OPACITY,
+                        )
+
+                    compact_pos = self.compact_homes[ix * ny * nz + iy * nz + iz]
+                    cube.move_to(compact_pos)
+
+                    free_home = np.array([
+                        ox + ix * self.SPACING,
+                        oy + iy * self.SPACING,
+                        oz + iz * self.SPACING,
+                    ])
+                    dist = np.linalg.norm(free_home)
+                    outward = free_home / dist if dist > 1e-4 else self._random_axis(rng)
 
                     cube_idx     = ix * ny * nz + iy * nz + iz
                     phase_offset = (cube_idx / n_cubes) * self.PHASE_STAGGER
 
                     meta = {
-                        'home':          home.copy(),
-                        'outward':       outward,
-                        'current_pos':   home.copy(),
-                        'axis':          self._random_axis(rng),
-                        'speed':         float(rng.uniform(self.SPEED_MIN, self.SPEED_MAX))
-                                         * int(rng.choice([-1, 1])),
-                        'last_roll_t':   -999.0,
-                        'phase_offset':  phase_offset,
-                        'home_dist':     float(dist),
+                        'free_home':    free_home.copy(),
+                        'outward':      outward,
+                        'current_pos':  compact_pos.copy(),
+                        'axis':         self._random_axis(rng),
+                        'speed':        float(rng.uniform(self.SPEED_MIN, self.SPEED_MAX))
+                                        * int(rng.choice([-1, 1])),
+                        'last_roll_t':  -999.0,
+                        'phase_offset': phase_offset,
                     }
                     cube_group.add(cube)
                     meta_list.append(meta)
 
+        print(f"✓ Grid: {nx}x{ny}x{nz} = {n_cubes} cubes")
         return cube_group, meta_list
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -307,51 +390,40 @@ class ReactiveGeometry(ThreeDScene):
 
     # ── Camera ────────────────────────────────────────────────────────────────
 
-    def _build_camera_path(self, duration):
-        n = max(4, int(duration / 5))
-        waypoints, phi_deg, theta_deg = [], 62.0, 38.0
-        for i in range(n):
-            p = i / max(n - 1, 1)
-            phi_deg   = phi_deg   * 0.6 + (50.0 + 25.0 * np.sin(p * pi * 1.3)) * 0.4
-            theta_deg = theta_deg * 0.6 + (30.0 + p * 150.0)                    * 0.4
-            waypoints.append((phi_deg * DEGREES, theta_deg * DEGREES))
-        return waypoints
+    def _apply_camera(self, t, duration, zoom_extra, mod_zoom):
+        """
+        Refactored to be a slow, persistent, atmospheric pan around the geometry.
+        """
+        # Slow orbit: roughly 4 degrees per second
+        theta = (45.0 + (t * 4.0)) * DEGREES 
+        
+        # Gentle nod up and down over a very long period
+        phi = (65.0 + 15.0 * np.sin(t * pi / 40.0)) * DEGREES 
+        
+        # Subtle drift in and out
+        zoom = self.ZOOM_BASE + 0.15 * mod_zoom + zoom_extra
 
-    def _apply_camera(self, waypoints, t, duration, zoom_extra):
-        if len(waypoints) >= 2:
-            prog = min(t / duration, 1.0)
-            fi   = prog * (len(waypoints) - 1)
-            lo, hi = int(fi), min(int(fi) + 1, len(waypoints) - 1)
-            frac = fi - lo
-            phi_lo, theta_lo = waypoints[lo]
-            phi_hi, theta_hi = waypoints[hi]
-            self.camera.set_phi(phi_lo  + frac * (phi_hi  - phi_lo))
-            self.camera.set_theta(theta_lo + frac * (theta_hi - theta_lo))
-        prog = min(t / duration, 1.0)
-        self.camera.set_zoom(
-            self.ZOOM_FAR + (self.ZOOM_CLOSE - self.ZOOM_FAR) * np.sin(prog * pi)
-            + zoom_extra
-        )
+        self.camera.set_phi(phi)
+        self.camera.set_theta(theta)
+        self.camera.set_zoom(max(0.15, zoom))
 
-    # ── Main animation engine ─────────────────────────────────────────────────
+    # ── Main engine ───────────────────────────────────────────────────────────
 
     def _run(self, mass, cube_grid, meta_list, sphere,
-             analyzer, duration, waypoints):
+             analyzer, duration):
 
-        # Initial global colors
         c1, c2 = random.sample(self.COLORS, 2)
-        
         global_state = {
             'axis':             self._random_axis(),
-            'speed':            random.uniform(self.GLOBAL_SPEED_MIN, self.GLOBAL_SPEED_MAX) * random.choice([-1, 1]),
+            'speed':            self.GLOBAL_SPEED_BASE,
             'last_roll_t':      -999.0,
+            'hit_count':        0,
             'color_contracted': c1,
-            'color_expanded':   c2
+            'color_expanded':   c2,
         }
-        
-        sphere_axis  = self._random_axis()
-        sphere_r_ref = [self.sphere_radius_rest]   
 
+        sphere_axis  = self._random_axis()
+        sphere_r_ref = [self.sphere_r_rest]
         ripple = {
             'opacity': self.SPHERE_STROKE_OPACITY,
             'width':   self.SPHERE_STROKE_WIDTH,
@@ -362,12 +434,29 @@ class ReactiveGeometry(ThreeDScene):
             'zoom_extra':  0.0,
         }
 
+        compact_norm = self._make_compact_machine()
+
         def updater(mobject, dt):
             state['elapsed'] += dt
             t = state['elapsed']
             if t > duration:
                 return
 
+            # ── Slow modulation ───────────────────────────────────────────────
+            mod_rotation   = slow_sine(t, self.MOD_ROTATION_PERIOD,   phase=0.0)
+            mod_breath     = slow_sine(t, self.MOD_BREATH_PERIOD,      phase=1.1)
+            mod_opacity    = slow_sine(t, self.MOD_OPACITY_PERIOD,     phase=0.7)
+            mod_sphere_rot = slow_sine(t, self.MOD_SPHERE_ROT_PERIOD,  phase=3.1)
+            mod_color_bias = slow_sine(t, self.MOD_COLOR_BLEND_PERIOD, phase=1.8)
+            mod_zoom       = slow_sine(t, 25.0,                        phase=2.3)
+
+            # Global speeds are much tighter and lower now
+            global_speed_mod = lerp(0.01, 0.035, mod_rotation)
+            breath_omega     = self.breath_omega_base * lerp(0.80, 1.20, mod_breath)
+            fill_opacity     = lerp(0.55, 0.85, mod_opacity)
+            sphere_rot_speed = lerp(0.01, 0.04, mod_sphere_rot)
+
+            # ── Audio ─────────────────────────────────────────────────────────
             if analyzer:
                 signal = min(1.0,
                              analyzer.get_onset_at_time(t) * 0.65
@@ -379,88 +468,94 @@ class ReactiveGeometry(ThreeDScene):
                       and state['prev_signal'] < self.HIT_THRESHOLD)
             state['prev_signal'] = signal
 
-            # ── Bass hit ────────────────────────────────────────────────────
-            if is_hit:
-                if t - global_state['last_roll_t'] >= self.ROLL_COOLDOWN:
-                    global_state['axis']  = self._random_axis()
-                    global_state['speed'] = (
-                        random.uniform(self.GLOBAL_ROLL_SPEED_MIN,
-                                       self.GLOBAL_ROLL_SPEED_MAX)
-                        * random.choice([-1, 1]))
-                    global_state['last_roll_t'] = t
-                    
-                    # Randomize the two global mass colors on beat
-                    new_contracted, new_expanded = random.sample(self.COLORS, 2)
-                    global_state['color_contracted'] = new_contracted
-                    global_state['color_expanded'] = new_expanded
+            # ── Bass hit (Neutered for atmosphere) ────────────────────────────
+            if is_hit and t - global_state['last_roll_t'] >= self.ROLL_COOLDOWN:
+                global_state['hit_count']  += 1
+                global_state['last_roll_t'] = t
 
-                state['zoom_extra'] = min(state['zoom_extra'] + self.ZOOM_BEAT,
-                                          self.ZOOM_BEAT)
+                # Smoothly transition colors on hit instead of chaotic movement
+                global_state['color_contracted'], global_state['color_expanded'] = \
+                    random.sample(self.COLORS, 2)
+
+                # Gentle ripple instead of a zoom punch
                 ripple['opacity'] = self.RIPPLE_OPACITY
                 ripple['width']   = self.RIPPLE_WIDTH
 
+            # ── Ripple + zoom decay ───────────────────────────────────────────
             ripple['opacity'] = max(self.SPHERE_STROKE_OPACITY,
                                     ripple['opacity'] - self.RIPPLE_DECAY * dt)
             ripple['width']   = max(self.SPHERE_STROKE_WIDTH,
                                     ripple['width']   - self.RIPPLE_DECAY * dt)
-
             state['zoom_extra'] = max(0.0, state['zoom_extra'] - self.ZOOM_DECAY * dt)
 
+            # ── Global rotation ───────────────────────────────────────────────
+            # Drift is now constant and atmospheric
+            target_spd = global_speed_mod * (np.sign(global_state['speed']) or 1.0)
+            global_state['speed'] += (target_spd - global_state['speed']) * dt * 0.1
             mass.rotate(global_state['speed'] * dt,
                         axis=global_state['axis'],
                         about_point=ORIGIN)
 
-            sphere.rotate(self.SPHERE_ROTATION_SPEED * dt,
+            sphere.rotate(sphere_rot_speed * dt,
                           axis=sphere_axis,
                           about_point=ORIGIN)
 
-            max_reach = self.sphere_radius_rest
+            # ── Compact norm from state machine ───────────────────────────────
+            c_norm = compact_norm(t)
+
+            # ── Per-cube update ───────────────────────────────────────────────
+            max_reach = 0.1
 
             for i, cube in enumerate(cube_grid):
                 meta = meta_list[i]
 
-                if is_hit:
-                    # Reroll the individual spin axes on beat, but colors are handled globally now
-                    self._dice_roll(meta, t)
-
-                # Staggered breathing
-                phase         = self.breath_omega * t - meta['phase_offset']
-                breath_norm   = (1.0 - np.cos(phase)) / 2.0        # 0–1
+                phase         = breath_omega * t - meta['phase_offset']
+                breath_norm   = (1.0 - np.cos(phase)) / 2.0
                 breath_offset = self.EXPAND_DISTANCE * breath_norm
 
-                target_pos = meta['home'] + meta['outward'] * breath_offset
+                breath_target  = meta['free_home'] + meta['outward'] * breath_offset
+                compact_target = self.compact_homes[i]
+                target_pos     = lerp(breath_target, compact_target, c_norm)
+
                 cube.shift(target_pos - meta['current_pos'])
                 meta['current_pos'] = target_pos.copy()
 
-                reach = meta['home_dist'] + breath_offset
-                if reach > max_reach:
-                    max_reach = reach
+                wd = float(np.linalg.norm(cube.get_center()))
+                if wd > max_reach:
+                    max_reach = wd
 
-                cube.rotate(meta['speed'] * dt,
+                spin_scale = lerp(1.0, 0.08, c_norm)
+                cube.rotate(meta['speed'] * spin_scale * dt,
                             axis=meta['axis'],
                             about_point=cube.get_center())
 
-                # ── Two-Tone Interpolation ───────────────────────────────────
-                # Calculate display color bridging between the global contracted/expanded states
-                display_color = blend_colors(global_state['color_contracted'],
-                                             global_state['color_expanded'], 
-                                             breath_norm)
-                
-                opacity = (self.OPACITY_REST
-                             + (self.OPACITY_PEAK - self.OPACITY_REST) * breath_norm)
-                cube.set_fill(display_color, opacity=opacity)
+                # ── Fill color: two-tone blend ────────────────────────────────
+                blend_t = breath_norm * lerp(0.3, 1.0, mod_color_bias)
+                blend_t *= (1.0 - c_norm * 0.9)
+                display_color = blend_colors(
+                    global_state['color_contracted'],
+                    global_state['color_expanded'],
+                    blend_t,
+                )
+                cube_opacity = fill_opacity + 0.08 * breath_norm
+                cube.set_fill(display_color, opacity=min(1.0, cube_opacity))
 
-                stroke_opacity = 0.12 + 0.35 * breath_norm
-                cube.set_stroke(display_color, width=0.4, opacity=stroke_opacity)
+                for face in cube.family_members_with_points():
+                    face.set_stroke(
+                        color=self.EDGE_COLOR,
+                        width=self.EDGE_WIDTH,
+                        opacity=self.EDGE_OPACITY,
+                    )
 
-            target_r = max_reach + self.CUBE_SIZE * 0.5
+            # ── Sphere resize + ripple ────────────────────────────────────────
+            target_r = max_reach + self.CUBE_SIZE * 0.65
             self._resize_sphere(sphere, target_r, sphere_r_ref)
-
             sphere.set_stroke(self.SPHERE_COLOR,
                                width=ripple['width'],
                                opacity=ripple['opacity'])
 
-            self._apply_camera(waypoints, t, duration, state['zoom_extra'])
+            # ── Camera ───────────────────────────────────────────────────────
+            self._apply_camera(t, duration, state['zoom_extra'], mod_zoom)
 
         mass.add_updater(updater)
         self.wait(duration)
